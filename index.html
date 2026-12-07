@@ -325,7 +325,7 @@
 
             let blockUrl; // Global variable for blockUrl
 
-            // --- Guide data: epg.ass (EPG2) from epg.josh.red, cached in IndexedDB ---
+            // --- Guide data: epg.ass (EPG3, or EPG2 before Dec 2026) from epg.josh.red, cached in IndexedDB ---
             const EPG_ASS_URL = 'https://epg.josh.red/epg.ass';
             const EPG_MAX_AGE_MS = 6 * 60 * 60 * 1000;
             // Index = the channel number in epg.ass (dj's tdj/channels.zig order).
@@ -341,8 +341,47 @@
 
             function parseEpgAss(buf) {
                 const dv = new DataView(buf);
-                if (buf.byteLength < 16 || dv.getUint32(0, true) !== 0x32475045) throw new Error('epg.ass: not EPG2');
+                const magic = buf.byteLength >= 16 ? dv.getUint32(0, true) : 0;
+                if (magic !== 0x32475045 && magic !== 0x33475045) throw new Error('epg.ass: not EPG3 or EPG2');
                 if (dv.getUint32(4, true) !== EPG_CHANNELS.length) throw new Error('epg.ass: channel count changed');
+                return magic === 0x33475045 ? parseEpg3(buf, dv) : parseEpg2(buf, dv);
+            }
+
+            // EPG3: "EPG3", u32 channels, u32 programmes, u32 images, u32 strings length, u32 images length, u64;
+            // then a 32-byte record per programme (u64 start, u64 stop, u32 title offset, u32 title length,
+            // u32 image number or 0xFFFFFFFF, u16 channel, pad); then 16 bytes per image (8 unused, u32 offset,
+            // u32 length); then the strings (titles), then the images (JPEG).
+            function parseEpg3(buf, dv) {
+                if (buf.byteLength < 32) throw new Error('epg.ass: size mismatch');
+                const count = dv.getUint32(8, true), images = dv.getUint32(12, true);
+                const stringsLen = dv.getUint32(16, true), imagesLen = dv.getUint32(20, true);
+                const table = 32 + count * 32, strings = table + images * 16, pictures = strings + stringsLen;
+                if (buf.byteLength !== pictures + imagesLen) throw new Error('epg.ass: size mismatch');
+                const td = new TextDecoder();
+                const out = [];
+                for (let i = 0; i < count; i++) {
+                    const p = 32 + i * 32;
+                    const tOff = dv.getUint32(p + 16, true), tLen = dv.getUint32(p + 20, true);
+                    if (tOff + tLen > stringsLen) throw new Error('epg.ass: a title is past the end');
+                    const n = dv.getUint32(p + 24, true);
+                    let image = null;
+                    if (n < images) {
+                        const off = dv.getUint32(table + n * 16 + 8, true), len = dv.getUint32(table + n * 16 + 12, true);
+                        if (off + len > imagesLen) throw new Error('epg.ass: an image is past the end');
+                        if (len) image = new Uint8Array(buf, pictures + off, len);
+                    }
+                    out.push({
+                        start: Number(dv.getBigUint64(p, true)) * 1000,
+                        stop: Number(dv.getBigUint64(p + 8, true)) * 1000,
+                        title: td.decode(new Uint8Array(buf, strings + tOff, tLen)),
+                        image,
+                        channel: EPG_CHANNELS[dv.getUint16(p + 28, true)],
+                    });
+                }
+                return out;
+            }
+
+            function parseEpg2(buf, dv) {
                 const count = dv.getUint32(8, true);
                 const pool = 16 + 20000 * 40;
                 if (buf.byteLength !== pool + dv.getUint32(12, true)) throw new Error('epg.ass: size mismatch');
